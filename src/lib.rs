@@ -54,6 +54,35 @@
 //! | [`protocol`] | GATT UUIDs and BLE constants |
 //! | [`parse`] | Protobuf decoders for BLE notification payloads |
 //! | [`wire`] | Generated protobuf types from `device_v4.proto` |
+//!
+//! ## Protobuf code generation
+//!
+//! The [`wire`] module contains Rust types generated from `proto/device_v4.proto`
+//! using [`prost`]. By default, **pre-generated code** is bundled in
+//! `src/wire_generated.rs` so you do **not** need `protoc` installed.
+//!
+//! To regenerate from the `.proto` file (e.g. after modifying it), enable the
+//! `regenerate-proto` feature:
+//!
+//! ```bash
+//! cargo build --features regenerate-proto
+//! ```
+//!
+//! This requires the `protoc` compiler to be available on your `PATH`.
+//! After regenerating, copy the output to `src/wire_generated.rs` to update
+//! the bundled version:
+//!
+//! ```bash
+//! cp target/debug/build/mendi-*/out/mendi.rs src/wire_generated.rs
+//! ```
+//!
+//! ## Feature flags
+//!
+//! | Feature | Description |
+//! |---------|-------------|
+//! | `simulate` | Simulated + mock devices for testing without hardware |
+//! | `tui` | Terminal UI with real-time charts (implies `simulate`) |
+//! | `regenerate-proto` | Rebuild protobuf types from `.proto` (requires `protoc`) |
 
 pub mod mendi_client;
 pub mod parse;
@@ -71,8 +100,16 @@ pub mod types;
 pub mod simulate;
 
 /// Generated protobuf types from the Mendi V4 wire protocol.
+///
+/// By default the pre-generated code in `src/wire_generated.rs` is used.
+/// Enable the `regenerate-proto` feature (requires `protoc`) to rebuild from
+/// `proto/device_v4.proto`.
 pub mod wire {
+    #[cfg(feature = "regenerate-proto")]
     include!(concat!(env!("OUT_DIR"), "/mendi.rs"));
+
+    #[cfg(not(feature = "regenerate-proto"))]
+    include!("wire_generated.rs");
 }
 
 /// Convenience re-exports.

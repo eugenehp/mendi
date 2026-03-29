@@ -90,12 +90,44 @@ mendi = "0.1.0"
 mendi = { version = "0.1.0", features = ["simulate"] }
 ```
 
+## Features
+
+| Feature | Default | Description |
+|---------|---------|-------------|
+| `simulate` | No | Simulated and mock devices for testing without hardware |
+| `tui` | No | Terminal UI with real-time charts (implies `simulate`) |
+| `regenerate-proto` | No | Rebuild protobuf Rust types from `proto/device_v4.proto` (requires `protoc`) |
+
+By default, no extra features are enabled and **no system dependencies** are
+required beyond a Rust toolchain.
+
 ## Protocol details
 
 The wire protocol is defined in `proto/device_v4.proto` (protobuf v3). All
 characteristics use protobuf encoding. The Frame characteristic (0xABB1) is
 the primary data stream, delivering real-time sensor readings at the headband's
 native sample rate.
+
+### Protobuf code generation
+
+The Rust types for the wire protocol live in the `wire` module. By default,
+**pre-generated code** is used (`src/wire_generated.rs`), so you do **not**
+need `protoc` or the Protocol Buffers compiler installed to build this crate.
+
+If you modify `proto/device_v4.proto` and want to regenerate the Rust types,
+enable the `regenerate-proto` feature:
+
+```bash
+cargo build --features regenerate-proto
+```
+
+This requires `protoc` to be installed on your system ([install instructions](https://grpc.io/docs/protoc-installation/)).
+After regenerating, copy the output from `target/debug/build/mendi-*/out/mendi.rs`
+to `src/wire_generated.rs` to update the bundled version:
+
+```bash
+cp target/debug/build/mendi-*/out/mendi.rs src/wire_generated.rs
+```
 
 ### Frame fields
 

@@ -1,6 +1,6 @@
 [package]
 name          = "mendi"
-version       = "0.0.1"
+version       = "0.0.2"
 edition       = "2021"
 description   = "Rust client for the Mendi neurofeedback headband over BLE using btleplug"
 keywords      = ["fnirs", "neurofeedback", "ble", "mendi", "brain"]
@@ -34,9 +34,10 @@ path = "src/bin/tui.rs"
 required-features = ["tui"]
 
 [features]
-default   = []
-simulate  = ["dep:rand"]
-tui       = ["dep:ratatui", "dep:crossterm", "simulate"]
+default            = []
+simulate           = ["dep:rand"]
+tui                = ["dep:ratatui", "dep:crossterm", "simulate"]
+regenerate-proto   = ["dep:prost-build"]
 
 [dependencies]
 btleplug   = "0.11.8"
@@ -52,4 +53,4 @@ ratatui    = { version = "0.30.0", features = ["crossterm"], optional = true }
 crossterm  = { version = "0.29", optional = true }
 
 [build-dependencies]
-prost-build = "0.13"
+prost-build = { version = "0.13", optional = true }
