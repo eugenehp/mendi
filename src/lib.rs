@@ -80,23 +80,32 @@
 //!
 //! | Feature | Description |
 //! |---------|-------------|
-//! | `simulate` | Simulated + mock devices for testing without hardware |
-//! | `tui` | Terminal UI with real-time charts (implies `simulate`) |
+//! | `simulate` | Simulated + mock devices for testing without hardware (native only) |
+//! | `tui` | Terminal UI with real-time charts (implies `simulate`; native only) |
 //! | `regenerate-proto` | Rebuild protobuf types from `.proto` (requires `protoc`) |
+//!
+//! ## Browser
+//!
+//! BLE goes through [webbluetooth](https://github.com/eugenehp/webbluetooth),
+//! so the library builds for `wasm32-unknown-unknown` with no feature flags:
+//! `cargo build --lib --target wasm32-unknown-unknown`.
+//!
+//! A page loading it supplies `mendi.mendi_now_ms` (`() => Date.now()`) as an
+//! import alongside the shim's: std has no wall clock on that target, and
+//! every reading is timestamped. `examples/web` is a complete page.
 
 pub mod mendi_client;
 pub mod parse;
 pub mod protocol;
 pub mod types;
 
-/// Simulated and mock Mendi devices for testing without hardware.
-///
-/// Requires `--features simulate`.
-///
-/// - [`simulate::SimulatedDevice`] — generates realistic fNIRS data with
-///   sinusoidal optical signals, IMU noise, and periodic battery/calibration.
-/// - [`simulate::MockDevice`] — deterministic scripted mock for unit tests.
-#[cfg(feature = "simulate")]
+// Spawning and timers differ between a native runtime and a browser event
+// loop. Internal: which one is in use is not something a caller chooses.
+mod platform;
+
+// Documented in `simulate.rs` itself: with docs on both sides, rustdoc
+// resolves the module's links from here, where its items are not in scope.
+#[cfg(all(feature = "simulate", not(target_arch = "wasm32")))]
 pub mod simulate;
 
 /// Generated protobuf types from the Mendi V4 wire protocol.

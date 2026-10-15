@@ -3,21 +3,11 @@
 //! Each characteristic sends protobuf-encoded messages as defined in
 //! `device_v4.proto`. This module decodes the raw bytes into typed events.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use prost::Message;
 
+use crate::platform::now_ms;
 use crate::types::{BatteryReading, CalibrationReading, DiagnosticsReading, FrameReading, SensorReading};
 use crate::wire;
-
-/// Current wall-clock time in milliseconds since Unix epoch.
-fn now_ms() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before epoch")
-        .as_secs_f64()
-        * 1000.0
-}
 
 /// Validate a raw BLE notification from the Frame characteristic.
 ///

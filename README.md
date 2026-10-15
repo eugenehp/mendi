@@ -3,6 +3,11 @@
 Async Rust library and CLI for streaming fNIRS neurofeedback data from
 [Mendi](https://www.mendi.io/) headbands over Bluetooth Low Energy.
 
+BLE goes through [webbluetooth](https://github.com/eugenehp/webbluetooth), a
+Rust port of the Web Bluetooth API that talks to CoreBluetooth, BlueZ, WinRT,
+Android and the browser through one surface. The library builds for
+`wasm32-unknown-unknown` with no feature flags; Rust 1.94 or newer is required.
+
 ## Hardware
 
 The Mendi headband is a consumer fNIRS (functional near-infrared spectroscopy)
@@ -84,22 +89,58 @@ Keys: `1` IR view, `2` full view, `+/-` scale, `a` auto-scale,
 
 ```toml
 [dependencies]
-mendi = "0.1.0"
+mendi = "0.0.3"
 
 # With simulation/mock support for testing:
-mendi = { version = "0.1.0", features = ["simulate"] }
+mendi = { version = "0.0.3", features = ["simulate"] }
 ```
 
 ## Features
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `simulate` | No | Simulated and mock devices for testing without hardware |
-| `tui` | No | Terminal UI with real-time charts (implies `simulate`) |
+| `simulate` | No | Simulated and mock devices for testing without hardware (native only) |
+| `tui` | No | Terminal UI with real-time charts (implies `simulate`; native only) |
 | `regenerate-proto` | No | Rebuild protobuf Rust types from `proto/device_v4.proto` (requires `protoc`) |
 
 By default, no extra features are enabled and **no system dependencies** are
-required beyond a Rust toolchain.
+required beyond a Rust toolchain. At run time Linux needs BlueZ, which every
+desktop distribution ships.
+
+`simulate` and `tui` are inert on `wasm32-unknown-unknown` rather than compile
+errors: the simulator runs on tokio's timer and `crossterm` has no wasm backend.
+
+### Browser
+
+```bash
+cargo build --lib --target wasm32-unknown-unknown
+```
+
+On wasm, spawning and timers go through `webbluetooth-wasm` (the page's event
+loop and `setTimeout`) instead of tokio. Device access follows the Web
+Bluetooth grant model: the client asks for the Mendi service (`fc3eabb0-…`)
+and Device Information (`0x180A`), and nothing else.
+
+A page loading the module supplies one import of its own besides the
+`webbluetooth-wasm` shim's: the wall clock, which std does not have on
+`wasm32-unknown-unknown` and every reading is timestamped with.
+
+```js
+const instance = await instantiate(fetch('./your.wasm'), {
+  mendi: { mendi_now_ms: () => Date.now() },
+});
+```
+
+[`examples/web`](examples/web) is a page that streams from a headband over the
+browser's own Web Bluetooth — optical channels, IMU and temperature, drawn in a
+worker on an `OffscreenCanvas`:
+
+```bash
+examples/web/build.sh
+python3 -m http.server --directory examples/web/dist 8000
+```
+
+Then open <http://localhost:8000/> in Chrome or Edge.
 
 ## Protocol details
 
@@ -131,14 +172,15 @@ cp target/debug/build/mendi-*/out/mendi.rs src/wire_generated.rs
 
 ### Frame fields
 
-| Field     | Type  | Description                                    |
-|-----------|-------|------------------------------------------------|
-| acc_x/y/z | i32   | Accelerometer (±2G default, raw int16)         |
-| ang_x/y/z | i32   | Gyroscope (±125°/s default, raw int16)         |
-| temp      | f32   | Temperature in °C                               |
-| ir_l/r/p  | i32   | Infrared readings (left, right, pulse)         |
-| red_l/r/p | i32   | Red LED readings (left, right, pulse)          |
-| amb_l/r/p | i32   | Ambient light readings (left, right, pulse)    |
+| Field | Type | Description |
+|-------|------|-------------|
+| `timestamp` | f64 | Wall-clock time of arrival, ms since Unix epoch |
+| `acc_x`, `acc_y`, `acc_z` | i32 | Accelerometer (raw int16, ±2 g default) |
+| `ang_x`, `ang_y`, `ang_z` | i32 | Gyroscope (raw int16, ±125 °/s default) |
+| `temperature` | f32 | Temperature in °C |
+| `ir_left`, `ir_right`, `ir_pulse` | i32 | Infrared readings |
+| `red_left`, `red_right`, `red_pulse` | i32 | Red LED readings |
+| `amb_left`, `amb_right`, `amb_pulse` | i32 | Ambient light readings |
 
 Convenience methods on `FrameReading` convert raw IMU values to physical units:
 - `accel_x_g()`, `accel_y_g()`, `accel_z_g()` — acceleration in g
@@ -201,11 +243,15 @@ Once connected, the `MendiHandle` provides:
 | `enable_sensor()` | Start optical sensor data (some FW versions require this) |
 | `disable_sensor()` | Stop optical sensor data |
 | `write_sensor_register(addr, data)` | Low-level optical sensor register write |
-| `read_sensor_register(addr)` | Low-level optical sensor register read |
+| `read_sensor_register(addr)` | Low-level optical sensor register read; the value arrives as `MendiEvent::SensorRead` |
 | `write_imu_register(addr, data)` | Low-level IMU register write |
-| `read_imu_register(addr, n)` | Low-level IMU register read |
+| `read_imu_register(addr, n)` | Low-level IMU register read request (the response is not delivered yet) |
 | `is_connected()` | Check BLE connection status |
 | `disconnect()` | Gracefully disconnect |
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

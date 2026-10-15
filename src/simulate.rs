@@ -1,10 +1,12 @@
 //! Simulated Mendi headband for testing without hardware.
 //!
-//! Enabled with `--features simulate`. Provides:
+//! Enabled with `--features simulate`, on native targets only: the simulator
+//! runs on tokio's timer, which `wasm32-unknown-unknown` does not have.
+//! Provides:
 //!
 //! - [`SimulatedDevice`] — a fake headband that generates realistic fNIRS
 //!   data and emits [`MendiEvent`]s on an mpsc channel, matching the same
-//!   API surface as the real [`MendiClient`].
+//!   API surface as the real [`MendiClient`](crate::mendi_client::MendiClient).
 //! - [`MockDevice`] — a scripted mock where you push events manually,
 //!   useful for deterministic unit tests.
 //!
@@ -293,7 +295,7 @@ impl SimulatedDevice {
                 let _ = tx.send(MendiEvent::Calibration(cal)).await;
             }
 
-            tokio::time::sleep(interval).await;
+            crate::platform::sleep(interval).await;
         }
 
         // ── Disconnected ─────────────────────────────────────────────────────

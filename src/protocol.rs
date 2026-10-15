@@ -96,6 +96,13 @@ pub const CALIBRATION_CHARACTERISTIC: Uuid = mendi_uuid(0xABB6);
 
 // ── Device info (standard BLE characteristics) ───────────────────────────────
 
+/// Standard BLE Device Information service (`0x180A`), under which the
+/// firmware and hardware revision strings live.
+///
+/// Named separately because a Web Bluetooth grant covers exactly the services
+/// listed, so reading the revisions requires asking for this one too.
+pub const DEVICE_INFORMATION_SERVICE: Uuid = bt_uuid(0x180A);
+
 /// Standard BLE Firmware Revision String characteristic (`0x2A26`).
 pub const FIRMWARE_REVISION: Uuid = bt_uuid(0x2A26);
 

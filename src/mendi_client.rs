@@ -2,26 +2,102 @@
 //!
 //! Handles scanning, connecting, GATT subscription, and notification dispatch.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
-use btleplug::api::{
-    Central, CentralEvent, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
-};
-use btleplug::platform::{Adapter, Manager, Peripheral};
-use futures::StreamExt;
+use anyhow::{anyhow, Context, Result};
 use log::{debug, info, warn};
 use prost::Message;
 use tokio::sync::mpsc;
 use uuid::Uuid;
+use webbluetooth::chooser::{Candidate, FirstMatch};
+use webbluetooth::stream::{select_all, BoxStream, StreamExt};
+use webbluetooth::uuid::BluetoothUuid;
+use webbluetooth::{
+    Bluetooth, BluetoothDevice, DeviceFilter, Grant, LeScanOptions, RemoteGattCharacteristic,
+    RemoteGattServer, RequestDeviceOptions,
+};
 
 use crate::parse::{parse_adc, parse_calibration, parse_diagnostics, parse_frame, parse_sensor};
+use crate::platform;
 use crate::protocol::*;
 use crate::types::{DeviceInfo, MendiEvent, MENDI_FCC_ID};
 use crate::wire;
+
+// ── GATT helpers ─────────────────────────────────────────────────────────────
+
+// The adapter session is `Bluetooth::shared()`: one per process, cloned by
+// every caller. It has to be shared, because a `MendiDevice` is only usable
+// through the session that found it.
+//
+// The `Uuid` constants in `crate::protocol` are passed to webbluetooth as they
+// are, without conversion, through its `uuid` feature.
+
+/// What a device filter matches: anything named like a Mendi, and — when
+/// `filter_by_service_uuid` is set — advertising the Mendi service as well.
+fn device_filter(config: &MendiClientConfig) -> Result<DeviceFilter> {
+    let filter = DeviceFilter::new().name_prefix(&config.name_prefix);
+    Ok(if config.filter_by_service_uuid {
+        filter.service(MENDI_SERVICE_UUID)?
+    } else {
+        filter
+    })
+}
+
+/// What a device request asks for: the filter above, plus access to the two
+/// services the client reads from.
+///
+/// The services are named even when the filter already matches on one,
+/// because a Web Bluetooth grant covers exactly the services a request lists
+/// and `get_primary_service` refuses everything else.
+fn request_options(config: &MendiClientConfig) -> Result<RequestDeviceOptions> {
+    Ok(RequestDeviceOptions::new()
+        .filter(device_filter(config)?)
+        .optional_service(MENDI_SERVICE_UUID)?
+        .optional_service(DEVICE_INFORMATION_SERVICE)?)
+}
+
+/// What a scan reports. A scan grants nothing, so there is no service to name
+/// here — only what should be reported.
+fn scan_options(config: &MendiClientConfig) -> Result<LeScanOptions> {
+    Ok(LeScanOptions::new().filter(device_filter(config)?))
+}
+
+/// What adopting a scanned device grants: the Mendi service and Device
+/// Information, and no manufacturer data.
+fn mendi_grant() -> Result<Grant> {
+    Ok(Grant::new()
+        .service(MENDI_SERVICE_UUID)?
+        .service(DEVICE_INFORMATION_SERVICE)?)
+}
+
+/// Pick one characteristic out of a service's discovered set.
+fn find_char(chars: &[RemoteGattCharacteristic], uuid: Uuid) -> Option<RemoteGattCharacteristic> {
+    let want = BluetoothUuid::from(uuid);
+    chars.iter().find(|c| *c.uuid() == want).cloned()
+}
+
+/// Subscribe to a characteristic and tag each notification with its UUID.
+///
+/// Web Bluetooth subscribes per characteristic and yields bare values, so the
+/// UUID is attached here and [`select_all`] merges the tagged streams back into
+/// the single stream the dispatch loop reads.
+async fn subscribe_tagged(
+    characteristic: &RemoteGattCharacteristic,
+    uuid: Uuid,
+) -> Result<BoxStream<'static, (Uuid, Vec<u8>)>> {
+    let notifications = characteristic.start_notifications().await?;
+    Ok(notifications.map(move |value| (uuid, value)).boxed())
+}
+
+/// Read a UTF-8 string characteristic, or `None` if it is absent or unreadable.
+async fn read_string(chars: &[RemoteGattCharacteristic], uuid: Uuid) -> Option<String> {
+    let characteristic = find_char(chars, uuid)?;
+    let value = characteristic.read_value().await.ok()?;
+    String::from_utf8(value).ok()
+}
 
 // ── MendiDevice ──────────────────────────────────────────────────────────────
 
@@ -33,10 +109,13 @@ use crate::wire;
 pub struct MendiDevice {
     /// Advertised device name (e.g. "Mendi").
     pub name: String,
-    /// Platform BLE identifier (MAC address on Linux, UUID on macOS).
+    /// Platform BLE identifier.
+    /// • macOS / iOS — a per-host UUID the system assigns; the same headband
+    ///   has a different one on a different machine, because Apple never
+    ///   exposes the hardware address
+    /// • elsewhere — the Bluetooth address (`AA:BB:CC:DD:EE:FF`)
     pub id: String,
-    pub(crate) peripheral: Peripheral,
-    pub(crate) adapter: Adapter,
+    pub(crate) device: BluetoothDevice,
 }
 
 // ── MendiClientConfig ────────────────────────────────────────────────────────
@@ -104,83 +183,50 @@ impl MendiClient {
         Self { config }
     }
 
-    // ── Adapter helper ───────────────────────────────────────────────────────
-
-    async fn get_adapter() -> Result<Adapter> {
-        let manager = Manager::new().await?;
-        let adapters = manager.adapters().await?;
-        adapters
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("No Bluetooth adapter found"))
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn wait_for_adapter(adapter: &Adapter) {
-        use btleplug::api::CentralState;
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            match adapter.adapter_state().await {
-                Ok(CentralState::PoweredOn) => {
-                    info!("macOS: adapter is PoweredOn");
-                    break;
-                }
-                Ok(state) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        warn!("macOS: adapter still {state:?} after 3s — proceeding");
-                        break;
-                    }
-                    debug!("macOS: adapter state = {state:?}, waiting…");
-                }
-                Err(e) => {
-                    warn!("macOS: adapter_state() error: {e}");
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-
     // ── Scan ─────────────────────────────────────────────────────────────────
 
     /// Scan for all nearby Mendi headbands.
     ///
-    /// Runs for `config.scan_timeout_secs` seconds and returns all matching devices.
+    /// Runs for `config.scan_timeout_secs` seconds and returns all matching
+    /// devices. Every device returned has already been granted access to the
+    /// services the client uses, so [`MendiClient::connect_to`] does not have
+    /// to scan again.
     pub async fn scan(&self) -> Result<Vec<MendiDevice>> {
-        let adapter = Self::get_adapter().await?;
+        let bluetooth = Bluetooth::shared();
 
-        #[cfg(target_os = "macos")]
-        Self::wait_for_adapter(&adapter).await;
+        // Waits for the adapter's first state report — what the old macOS
+        // "wait for poweredOn" polling loop was doing by hand.
+        bluetooth
+            .availability()
+            .await
+            .context("Bluetooth is not usable")?;
 
         info!("Scanning for Mendi devices ({} s) …", self.config.scan_timeout_secs);
-        let scan_filter = if self.config.filter_by_service_uuid {
-            ScanFilter {
-                services: vec![MENDI_SERVICE_UUID],
-            }
-        } else {
-            ScanFilter::default()
-        };
-        adapter.start_scan(scan_filter).await?;
-        tokio::time::sleep(Duration::from_secs(self.config.scan_timeout_secs)).await;
-        adapter.stop_scan().await.ok();
+        let mut scan = bluetooth.request_le_scan(scan_options(&self.config)?).await?;
 
-        let mut found = vec![];
-        for p in adapter.peripherals().await? {
-            if let Ok(Some(props)) = p.properties().await {
-                if let Some(name) = props.local_name {
-                    if name.starts_with(&self.config.name_prefix) {
-                        let id = p.id().to_string();
-                        info!("Found: {name} (id={id})");
-                        found.push(MendiDevice {
-                            name,
-                            id,
-                            peripheral: p,
-                            adapter: adapter.clone(),
-                        });
-                    }
+        // A headband advertises repeatedly; keyed by id, each one is kept once.
+        let mut seen: BTreeMap<String, Candidate> = BTreeMap::new();
+        let window = Duration::from_secs(self.config.scan_timeout_secs);
+        let _ = platform::timeout(window, async {
+            while let Some(candidate) = scan.next().await {
+                if !seen.contains_key(&candidate.id) {
+                    info!("Found: {} (id={})", candidate.label(), candidate.id);
                 }
+                seen.insert(candidate.id.clone(), candidate);
+            }
+        })
+        .await;
+        scan.stop(); // stop the radio before connecting to anything
+
+        // A scan grants nothing, so each sighting is adopted into a device
+        // with the grant it will need once connected.
+        let grant = mendi_grant()?;
+        let mut found = vec![];
+        for (id, candidate) in seen {
+            let name = candidate.label().to_owned();
+            match bluetooth.adopt_candidate(&candidate, grant.clone()).await {
+                Ok(device) => found.push(MendiDevice { name, id, device }),
+                Err(e) => warn!("{name} ({id}) could not be adopted: {e}"),
             }
         }
         info!("{} device(s) found", found.len());
@@ -194,94 +240,72 @@ impl MendiClient {
         &self,
         device: MendiDevice,
     ) -> Result<(mpsc::Receiver<MendiEvent>, MendiHandle)> {
-        self.setup(device.peripheral, device.name, device.adapter)
-            .await
+        self.setup(device.device, device.name).await
     }
 
     /// Scan for the first Mendi device, connect, and start streaming.
     ///
     /// Convenience method when only one headband is expected.
     pub async fn connect(&self) -> Result<(mpsc::Receiver<MendiEvent>, MendiHandle)> {
-        let adapter = Self::get_adapter().await?;
-
-        #[cfg(target_os = "macos")]
-        Self::wait_for_adapter(&adapter).await;
+        let bluetooth = Bluetooth::shared();
+        bluetooth
+            .availability()
+            .await
+            .context("Bluetooth is not usable")?;
 
         info!("Scanning for Mendi device ({} s) …", self.config.scan_timeout_secs);
-        let scan_filter = if self.config.filter_by_service_uuid {
-            ScanFilter {
-                services: vec![MENDI_SERVICE_UUID],
-            }
-        } else {
-            ScanFilter::default()
-        };
-        adapter.start_scan(scan_filter).await?;
+        // `FirstMatch` returns as soon as something matching advertises, so
+        // the timeout is a deadline rather than a fixed scan window.
+        let timeout_secs = self.config.scan_timeout_secs;
+        let chooser = FirstMatch::with_timeout(Duration::from_secs(timeout_secs));
+        let device = bluetooth
+            .request_device_with(request_options(&self.config)?, &chooser)
+            .await
+            .map_err(|e| anyhow!("Timed out scanning for Mendi after {timeout_secs} s: {e}"))?;
 
-        let peripheral = self
-            .find_first(&adapter, &self.config.name_prefix, self.config.scan_timeout_secs)
-            .await?;
-        adapter.stop_scan().await.ok();
-
-        let props = peripheral.properties().await?.unwrap_or_default();
-        let name = props.local_name.unwrap_or_else(|| "Mendi".into());
+        let name = device.name().unwrap_or_else(|| "Mendi".into());
         info!("Found: {name}");
 
-        self.setup(peripheral, name, adapter).await
+        self.setup(device, name).await
     }
 
     // ── Setup ────────────────────────────────────────────────────────────────
 
     async fn setup(
         &self,
-        peripheral: Peripheral,
+        device: BluetoothDevice,
         device_name: String,
-        adapter: Adapter,
     ) -> Result<(mpsc::Receiver<MendiEvent>, MendiHandle)> {
-        // Connect with timeout
-        tokio::time::timeout(Duration::from_secs(10), peripheral.connect())
+        let gatt = device.gatt();
+
+        // `connect()` has no deadline of its own — it waits for the peripheral
+        // to come into range for as long as that takes — so one is imposed.
+        platform::timeout(Duration::from_secs(10), gatt.connect())
             .await
             .map_err(|_| anyhow!("BLE connect() timed out after 10 s"))??;
 
-        // Linux: wait for GATT cache to populate
-        #[cfg(target_os = "linux")]
-        tokio::time::sleep(Duration::from_millis(600)).await;
-
-        tokio::time::timeout(Duration::from_secs(15), peripheral.discover_services())
-            .await
-            .map_err(|_| anyhow!("discover_services() timed out after 15 s"))??;
+        let service = platform::timeout(
+            Duration::from_secs(15),
+            gatt.get_primary_service(MENDI_SERVICE_UUID),
+        )
+        .await
+        .map_err(|_| anyhow!("service discovery timed out after 15 s"))??;
+        let chars = service.get_characteristics(None).await?;
         info!("Connected, services discovered: {device_name}");
 
-        let chars: BTreeSet<Characteristic> = peripheral.characteristics();
-
-        let find_char = |uuid: Uuid| -> Option<Characteristic> {
-            chars.iter().find(|c| c.uuid == uuid).cloned()
+        // Read device info from the standard Device Information service. Not
+        // every firmware exposes it, so its absence is not an error.
+        let info_chars = match gatt.get_primary_service(DEVICE_INFORMATION_SERVICE).await {
+            Ok(s) => s.get_characteristics(None).await.unwrap_or_default(),
+            Err(e) => {
+                debug!("Device Information service unavailable: {e}");
+                vec![]
+            }
         };
-
-        // Read device info from standard BLE characteristics
-        let firmware_version = if let Some(c) = find_char(FIRMWARE_REVISION) {
-            peripheral
-                .read(&c)
-                .await
-                .ok()
-                .and_then(|v| String::from_utf8(v).ok())
-        } else {
-            None
-        };
-
-        let hardware_version = if let Some(c) = find_char(HARDWARE_REVISION) {
-            peripheral
-                .read(&c)
-                .await
-                .ok()
-                .and_then(|v| String::from_utf8(v).ok())
-        } else {
-            None
-        };
-
         let device_info = DeviceInfo {
-            firmware_version,
-            hardware_version,
-            id: peripheral.id().to_string(),
+            firmware_version: read_string(&info_chars, FIRMWARE_REVISION).await,
+            hardware_version: read_string(&info_chars, HARDWARE_REVISION).await,
+            id: device.id().to_owned(),
             name: device_name.clone(),
             fcc_id: MENDI_FCC_ID.into(),
         };
@@ -289,29 +313,31 @@ impl MendiClient {
 
         // ── Subscribe to characteristics ─────────────────────────────────────
 
+        let mut streams = vec![];
+
         // Frame (0xABB1) — main sensor data stream
-        if let Some(c) = find_char(FRAME_CHARACTERISTIC) {
-            peripheral.subscribe(&c).await?;
+        if let Some(c) = find_char(&chars, FRAME_CHARACTERISTIC) {
+            streams.push(subscribe_tagged(&c, FRAME_CHARACTERISTIC).await?);
             info!("Subscribed to Frame (0xABB1)");
         } else {
             warn!("Frame characteristic (0xABB1) not found");
         }
 
         // ADC / Battery (0xABB4)
-        if let Some(c) = find_char(ADC_CHARACTERISTIC) {
-            peripheral.subscribe(&c).await?;
+        if let Some(c) = find_char(&chars, ADC_CHARACTERISTIC) {
+            streams.push(subscribe_tagged(&c, ADC_CHARACTERISTIC).await?);
             info!("Subscribed to ADC (0xABB4)");
         }
 
         // Calibration (0xABB6)
-        if let Some(c) = find_char(CALIBRATION_CHARACTERISTIC) {
-            peripheral.subscribe(&c).await?;
+        if let Some(c) = find_char(&chars, CALIBRATION_CHARACTERISTIC) {
+            streams.push(subscribe_tagged(&c, CALIBRATION_CHARACTERISTIC).await?);
             info!("Subscribed to Calibration (0xABB6)");
         }
 
         // Sensor (0xABB2) — subscribe for register read responses
-        if let Some(c) = find_char(SENSOR_CHARACTERISTIC) {
-            peripheral.subscribe(&c).await?;
+        if let Some(c) = find_char(&chars, SENSOR_CHARACTERISTIC) {
+            streams.push(subscribe_tagged(&c, SENSOR_CHARACTERISTIC).await?);
             info!("Subscribed to Sensor (0xABB2)");
         }
 
@@ -321,8 +347,8 @@ impl MendiClient {
         let _ = tx.send(MendiEvent::Connected(device_info)).await;
 
         // Diagnostics (0xABB5) — read once and send as event
-        if let Some(c) = find_char(DIAGNOSTICS_CHARACTERISTIC) {
-            match peripheral.read(&c).await {
+        if let Some(c) = find_char(&chars, DIAGNOSTICS_CHARACTERISTIC) {
+            match c.read_value().await {
                 Ok(data) => {
                     if let Some(diag) = parse_diagnostics(&data) {
                         info!(
@@ -339,51 +365,35 @@ impl MendiClient {
         }
 
         // ── Disconnect guard ──────────────────────────────────────────────
-        // Both the adapter event watcher and the notification stream can
-        // detect disconnection. This flag ensures only one Disconnected
-        // event reaches the consumer.
+        // Both the disconnect watcher and the notification stream detect
+        // disconnection — in webbluetooth 0.0.4 a notification stream ends
+        // when its device disconnects. This flag ensures only one
+        // Disconnected event reaches the consumer.
         let disconnected = Arc::new(AtomicBool::new(false));
 
         // ── Disconnect watcher ───────────────────────────────────────────────
+        // Fires when the BLE link drops (headband powered off, out of range,
+        // and so on) — often sooner than the notification streams close.
         let disconnect_tx = tx.clone();
-        let peripheral_id = peripheral.id();
         let disconnected_w = Arc::clone(&disconnected);
-        tokio::spawn(async move {
-            match adapter.events().await {
-                Ok(mut events) => {
-                    while let Some(event) = events.next().await {
-                        if let CentralEvent::DeviceDisconnected(id) = event {
-                            if id == peripheral_id {
-                                info!("Disconnect watcher: device disconnected");
-                                if !disconnected_w.swap(true, Ordering::SeqCst) {
-                                    let _ = disconnect_tx.send(MendiEvent::Disconnected).await;
-                                }
-                                break;
-                            }
-                        }
-                    }
+        let mut disconnects = device.watch_disconnect();
+        platform::spawn(async move {
+            if disconnects.next().await.is_some() {
+                info!("Disconnect watcher: device disconnected");
+                if !disconnected_w.swap(true, Ordering::SeqCst) {
+                    let _ = disconnect_tx.send(MendiEvent::Disconnected).await;
                 }
-                Err(e) => warn!("Could not subscribe to adapter events: {e}"),
             }
         });
 
         // ── Notification dispatch ────────────────────────────────────────────
 
-        let peripheral_clone = peripheral.clone();
+        let mut notifications = select_all(streams);
         let disconnected_n = Arc::clone(&disconnected);
-        tokio::spawn(async move {
-            let mut notifications = match peripheral_clone.notifications().await {
-                Ok(n) => n,
-                Err(e) => {
-                    warn!("Could not get notifications stream: {e}");
-                    return;
-                }
-            };
-
+        platform::spawn(async move {
             let mut count: u64 = 0;
-            while let Some(notif) = notifications.next().await {
-                let data = &notif.value;
-                let uuid = notif.uuid;
+            while let Some((uuid, data)) = notifications.next().await {
+                let data = &data[..];
                 count += 1;
 
                 if count <= 5 || count.is_multiple_of(1000) {
@@ -413,11 +423,6 @@ impl MendiClient {
                     if let Some(sensor) = parse_sensor(data) {
                         let _ = tx.send(MendiEvent::SensorRead(sensor)).await;
                     }
-                } else if uuid == IMU_CHARACTERISTIC {
-                    // IMU register read responses (if subscribed)
-                    debug!("IMU notification (len={})", data.len());
-                    // IMU read responses are raw protobuf Imu messages;
-                    // no dedicated event type yet — log for now.
                 } else {
                     debug!("Unknown notification from {uuid}");
                 }
@@ -429,38 +434,9 @@ impl MendiClient {
             }
         });
 
-        let handle = MendiHandle {
-            peripheral,
-            chars: chars.into_iter().collect(),
-        };
+        let handle = MendiHandle { gatt, chars };
 
         Ok((rx, handle))
-    }
-
-    // ── Find first ───────────────────────────────────────────────────────────
-
-    async fn find_first(
-        &self,
-        adapter: &Adapter,
-        prefix: &str,
-        timeout_secs: u64,
-    ) -> Result<Peripheral> {
-        tokio::time::timeout(Duration::from_secs(timeout_secs), async {
-            loop {
-                for p in adapter.peripherals().await.unwrap_or_default() {
-                    if let Ok(Some(props)) = p.properties().await {
-                        if let Some(name) = &props.local_name {
-                            if name.starts_with(prefix) {
-                                return p;
-                            }
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-        })
-        .await
-        .map_err(|_| anyhow!("Timed out scanning for Mendi after {timeout_secs} s"))
     }
 }
 
@@ -471,13 +447,13 @@ impl MendiClient {
 /// Provides methods to write calibration settings, read sensor registers, and
 /// disconnect.
 pub struct MendiHandle {
-    peripheral: Peripheral,
-    chars: Vec<Characteristic>,
+    gatt: RemoteGattServer,
+    chars: Vec<RemoteGattCharacteristic>,
 }
 
 impl MendiHandle {
-    fn find_char(&self, uuid: Uuid) -> Option<&Characteristic> {
-        self.chars.iter().find(|c| c.uuid == uuid)
+    fn find_char(&self, uuid: Uuid) -> Option<RemoteGattCharacteristic> {
+        find_char(&self.chars, uuid)
     }
 
     /// Write a calibration message to the headband.
@@ -502,9 +478,7 @@ impl MendiHandle {
             low_power_mode: low_power,
         };
         let payload = msg.encode_to_vec();
-        self.peripheral
-            .write(char, &payload, WriteType::WithResponse)
-            .await?;
+        char.write_value_with_response(&payload).await?;
         Ok(())
     }
 
@@ -521,16 +495,14 @@ impl MendiHandle {
             data,
         };
         let payload = msg.encode_to_vec();
-        self.peripheral
-            .write(char, &payload, WriteType::WithResponse)
-            .await?;
+        char.write_value_with_response(&payload).await?;
         Ok(())
     }
 
     /// Read a sensor register.
     ///
-    /// Sends a read request; the response arrives as a notification on the
-    /// Sensor characteristic (0xABB2).
+    /// Sends a read request; the response arrives as
+    /// [`MendiEvent::SensorRead`] on the event channel.
     pub async fn read_sensor_register(&self, address: u32) -> Result<()> {
         let char = self
             .find_char(SENSOR_CHARACTERISTIC)
@@ -541,9 +513,7 @@ impl MendiHandle {
             data: 0,
         };
         let payload = msg.encode_to_vec();
-        self.peripheral
-            .write(char, &payload, WriteType::WithResponse)
-            .await?;
+        char.write_value_with_response(&payload).await?;
         Ok(())
     }
 
@@ -560,16 +530,15 @@ impl MendiHandle {
             data: data.to_vec(),
         };
         let payload = msg.encode_to_vec();
-        self.peripheral
-            .write(char, &payload, WriteType::WithResponse)
-            .await?;
+        char.write_value_with_response(&payload).await?;
         Ok(())
     }
 
     /// Read from an IMU register.
     ///
-    /// Sends a read request; the response arrives as a notification on the
-    /// IMU characteristic (0xABB3).
+    /// Sends a read request only. The response is a notification on the IMU
+    /// characteristic (0xABB3), which the client does not subscribe to and
+    /// has no event for, so it is not delivered.
     pub async fn read_imu_register(&self, address: u32, num_bytes: u32) -> Result<()> {
         let char = self
             .find_char(IMU_CHARACTERISTIC)
@@ -580,9 +549,7 @@ impl MendiHandle {
             data: vec![],
         };
         let payload = msg.encode_to_vec();
-        self.peripheral
-            .write(char, &payload, WriteType::WithResponse)
-            .await?;
+        char.write_value_with_response(&payload).await?;
         Ok(())
     }
 
@@ -601,9 +568,7 @@ impl MendiHandle {
             data: 0,
         };
         let payload = msg.encode_to_vec();
-        self.peripheral
-            .write(char, &payload, WriteType::WithResponse)
-            .await?;
+        char.write_value_with_response(&payload).await?;
         info!("Sensor enabled");
         Ok(())
     }
@@ -622,21 +587,19 @@ impl MendiHandle {
             data: 0,
         };
         let payload = msg.encode_to_vec();
-        self.peripheral
-            .write(char, &payload, WriteType::WithResponse)
-            .await?;
+        char.write_value_with_response(&payload).await?;
         info!("Sensor disabled");
         Ok(())
     }
 
     /// Check if the headband is still connected.
     pub async fn is_connected(&self) -> bool {
-        self.peripheral.is_connected().await.unwrap_or(false)
+        self.gatt.connected()
     }
 
     /// Disconnect from the headband.
     pub async fn disconnect(&self) -> Result<()> {
-        self.peripheral.disconnect().await?;
+        self.gatt.disconnect();
         Ok(())
     }
 }
