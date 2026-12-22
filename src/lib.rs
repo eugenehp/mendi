@@ -103,6 +103,36 @@ pub mod types;
 // loop. Internal: which one is in use is not something a caller chooses.
 mod platform;
 
+// The Bluetooth layer: the one module that names a `webbluetooth` version,
+// chosen by a `wb-*` feature. Internal; see its docs for the contract.
+mod ble;
+
+// ── The Bluetooth crates, re-exported ────────────────────────────────────────
+
+/// The `webbluetooth` this crate is built against, for what a caller needs of
+/// it directly (e.g. `Bluetooth::set_shared` before anything opens Bluetooth).
+///
+/// Use it from here rather than depending on `webbluetooth` yourself. Cargo
+/// treats each 0.0.x release as incompatible with the next, so a caller pinned
+/// to a different one than this crate resolves to *two* copies — and its
+/// `Bluetooth::shared()` memoises into a `OnceLock`, so two copies are two BLE
+/// sessions, and devices found through one will not connect through the other.
+/// Through this path there is only ever the one.
+///
+/// Which version it is follows the `wb-*` feature (`wb-006`: 0.0.6), so a
+/// change of version is a change of this crate's minor version.
+#[cfg(feature = "wb-006")]
+pub use webbluetooth;
+
+/// The `webbluetooth-wasm` this crate is built against (browser only): spawn
+/// your top-level task with its `exec::spawn`, and ship its `SHIM_JS`.
+///
+/// From here for the same reason as [`webbluetooth`](mod@webbluetooth),
+/// more sharply: `exec` and `host` keep their task table and pending requests
+/// in module-level state, so a second copy is an executor nothing drives.
+#[cfg(all(feature = "wb-006", target_arch = "wasm32"))]
+pub use webbluetooth_wasm;
+
 // Documented in `simulate.rs` itself: with docs on both sides, rustdoc
 // resolves the module's links from here, where its items are not in scope.
 #[cfg(all(feature = "simulate", not(target_arch = "wasm32")))]
@@ -128,13 +158,13 @@ pub mod wire {
 /// ```
 pub mod prelude {
     pub use crate::mendi_client::{MendiClient, MendiClientConfig, MendiDevice, MendiHandle};
+    pub use crate::protocol::{
+        mendi_uuid, ADC_CHARACTERISTIC, CALIBRATION_CHARACTERISTIC, DIAGNOSTICS_CHARACTERISTIC,
+        FRAME_CHARACTERISTIC, IMU_CHARACTERISTIC, MENDI_SERVICE_UUID, OPTICAL_CHANNEL_NAMES,
+        SENSOR_CHARACTERISTIC,
+    };
     pub use crate::types::{
         BatteryReading, CalibrationReading, DeviceInfo, DiagnosticsReading, FrameReading,
         MendiEvent, SensorReading, ACCEL_SCALE, GYRO_SCALE, MENDI_FCC_ID,
-    };
-    pub use crate::protocol::{
-        mendi_uuid, FRAME_CHARACTERISTIC, ADC_CHARACTERISTIC, CALIBRATION_CHARACTERISTIC,
-        DIAGNOSTICS_CHARACTERISTIC, SENSOR_CHARACTERISTIC, IMU_CHARACTERISTIC,
-        MENDI_SERVICE_UUID, OPTICAL_CHANNEL_NAMES,
     };
 }

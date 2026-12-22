@@ -121,7 +121,7 @@ mod web {
         // The library's own spawn is internal, and a browser has no tokio
         // runtime to hand this to. `exec` is the executor the BLE calls are
         // already being polled by.
-        webbluetooth_wasm::exec::spawn(async {
+        mendi::webbluetooth_wasm::exec::spawn(async {
             // Bracketing the whole task, so the button comes back whether this
             // ended in a disconnection or an error.
             unsafe { mendi_active(1) };

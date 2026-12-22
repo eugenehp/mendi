@@ -122,12 +122,13 @@ sent. The window is the TUI's — 5 samples at 25 Hz.
 
 1. **A browser has no tokio runtime.** The library handles its own internals
    (see `src/platform.rs`), but to spawn *your* top-level task you want
-   `webbluetooth-wasm`'s `exec::spawn`, as `mendi_connect` does. Add it under
-   `[target.'cfg(target_arch = "wasm32")'.dependencies]`, at the same version
-   `webbluetooth` resolves to.
+   `webbluetooth-wasm`'s `exec::spawn`, as `mendi_connect` does. Take it from
+   the re-export, `mendi::webbluetooth_wasm`, rather than depending on
+   `webbluetooth-wasm` yourself: that is always the copy the library's BLE
+   calls run on, whichever `wb-*` version feature is selected.
 2. **Supply `mendi.mendi_now_ms`.** Leaving it out fails instantiation with
    the missing import named.
 3. **Emit the shim from your build**, rather than copying it once by hand.
-   `webbluetooth_wasm::SHIM_JS` is the file's contents as a `&str`, compiled in
+   `mendi::webbluetooth_wasm::SHIM_JS` is the file's contents as a `&str`, compiled in
    from the same source tree as the ABI, which is why `build.sh` copies it
    fresh on every build.
