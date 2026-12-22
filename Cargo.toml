@@ -8,7 +8,6 @@ categories    = ["science", "hardware-support", "asynchronous", "wasm"]
 authors       = ["Eugene Hauptmann"]
 license       = "MIT"
 repository    = "https://github.com/eugenehp/mendi"
-homepage      = "https://github.com/eugenehp/mendi"
 documentation = "https://docs.rs/mendi"
 readme        = "README.md"
 # webbluetooth requires it, so this crate does too.
